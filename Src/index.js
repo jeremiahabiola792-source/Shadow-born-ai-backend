@@ -37,7 +37,7 @@ async function searchWeb(query, apiKey) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        api_key: apiKey,
+        api_key: "tvly-1EOlE7-NcMxNeMHABWs4U4qYFdYbvTHkDARmPDTYGDj9p6GKH",
         query,
         search_depth: "basic",
         max_results: 5,
