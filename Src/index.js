@@ -66,7 +66,7 @@ async function askGroq(messages, env) {
         {
           method: "POST",
           headers: {
-            "Authorization": "Bearer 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",`,
+            "Authorization": "Bearer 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",`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
