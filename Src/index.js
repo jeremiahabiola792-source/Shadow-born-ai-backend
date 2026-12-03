@@ -118,10 +118,6 @@ export default {
       return json({ error: "Endpoint not found" }, 404);
     }
 
-    if (!env.GROQ_API_KEY) {
-      return json({ error: "Groq API key is not configured." }, 500);
-    }
-
     try {
       const contentLength = Number(request.headers.get("Content-Length") || 0);
 
