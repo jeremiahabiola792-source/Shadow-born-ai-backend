@@ -37,7 +37,7 @@ async function searchWeb(query, apiKey) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        api_key: "tvly-1EOlE7-NcMxNeMHABWs4U4qYFdYbvTHkDARmPDTYGDj9p6GKH",
+        api_key: "tvly key",
         query,
         search_depth: "basic",
         max_results: 5,
@@ -66,7 +66,7 @@ async function askGroq(messages, env) {
         {
           method: "POST",
           headers: {
-            "Authorization": "Bearer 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",`,
+            "Authorization": "Bearer gsk_key,`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
