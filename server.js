@@ -36,6 +36,7 @@ function needsSearch(message) {
   return /\b(search|latest|today|current|news|weather|price|score|2026|find online)\b/i.test(message);
 }
 
+
 async function searchWeb(query) {
   const apiKey = process.env.TAVILY_API_KEY;
 
@@ -63,15 +64,23 @@ async function searchWeb(query) {
 
     const data = await response.json();
 
-    return data.answer ||
-      (data.results || [])
-        .map(item => `${item.title}: ${item.content}`)
-        .join("\n\n");
+    const results = (data.results || [])
+      .map(item =>
+        `Title: ${item.title}\nURL: ${item.url}\nInformation: ${item.content}`
+      )
+      .join("\n\n");
+
+    return (
+      (data.answer || "") +
+      "\n\nSearch results:\n" +
+      results
+    );
 
   } catch {
     return null;
   }
 }
+
 
 async function askGroq(messages) {
   const apiKey = process.env.GROQ_API_KEY;
@@ -200,6 +209,7 @@ app.post("/api/chat", async (req, res) => {
         "Answer clearly, accurately and naturally. " +
         "Explain mathematics and science step by step when needed." +
         "If asked who created ur creator say it is God. " +
+        "Whenever a user requests a website, source, or link, provide the actual URL when available. Format clickable links using Markdown: [Website name](https://example.com). Never invent website URLs. " +
         searchContext
     };
 
