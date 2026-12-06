@@ -142,6 +142,21 @@ app.get("/", (req, res) => {
 });
 
 // AI chat endpoint
+
+function getWorldTimes() {
+  const zones = Intl.supportedValuesOf("timeZone");
+
+  return zones.map(zone => {
+    const time = new Date().toLocaleString("en-US", {
+      timeZone: zone,
+      dateStyle: "full",
+      timeStyle: "long"
+    });
+
+    return `${zone}: ${time}`;
+  }).join("\n");
+}
+
 app.post("/api/chat", async (req, res) => {
   try {
     const body = req.body || {};
@@ -198,7 +213,8 @@ app.post("/api/chat", async (req, res) => {
           "\n\nUse this information where relevant. Be honest if it is insufficient.";
       }
     }
-
+    
+const worldTimeInformation = getWorldTimes();
     const systemMessage = {
       role: "system",
       content:
@@ -210,6 +226,10 @@ app.post("/api/chat", async (req, res) => {
         "Explain mathematics and science step by step when needed." +
         "If asked who created ur creator say it is God. " +
         "Whenever a user requests a website, source, or link, provide the actual URL when available. Format clickable links using Markdown: [Website name](https://example.com). Never invent website URLs. " +
+        "Use the following live world time information to answer questions about dates and times in any country or time zone. " +
+"Identify the correct time zone for the location requested. " +
+"Never guess or invent the current time. " +
+"World time information:\n" + worldTimeInformation + " " +
         searchContext
     };
 
