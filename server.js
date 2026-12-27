@@ -4,19 +4,31 @@ import express from "express";
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+/* =====================================
+   CONFIGURATION
+===================================== */
+
+const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const TAVILY_URL = "https://api.tavily.com/search";
+const APISH_URL = "https://api.api.sh";
+
 const MODELS = [
   "openai/gpt-oss-120b",
   "openai/gpt-oss-20b"
 ];
 
 const MAX_MESSAGES = 30;
-const FOOTBALL_API = "https://v3.football.api-sports.io";
-const footballCache = new Map();
+const MAX_MESSAGE_LENGTH = 12000;
+
+app.use(express.json({ limit: "1mb" }));
 
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
   res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Content-Type");
+  res.header(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization"
+  );
 
   if (req.method === "OPTIONS") {
     return res.sendStatus(204);
@@ -25,561 +37,691 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "100kb" }));
+/* =====================================
+   CACHE
+===================================== */
 
-// DETECT WEB SEARCH QUESTIONS
-function needsSearch(message) {
-  return /\b(search|latest|today|current|news|weather|price|score|2026|find online)\b/i.test(message);
-}
+const cache = new Map();
 
-// DETECT TIME QUESTIONS
-function needsTime(message) {
-  return /\b(time|clock|timezone|time zone|date|today|tomorrow|yesterday|time difference|daylight saving)\b/i.test(message);
-}
+function getCache(key) {
+  const item = cache.get(key);
 
-// DETECT FOOTBALL QUESTIONS
-function needsFootball(message) {
-  return /\b(football|soccer|premier league|champions league|europa league|la liga|serie a|bundesliga|ligue 1|fa cup|fixtures|fixture|standings|league table|live score|football score|match|matches|kickoff|kick-off|goal|goals|liverpool|arsenal|chelsea|manchester|man city|man united|real madrid|barcelona|bayern|psg|juventus|tottenham)\b/i.test(message);
-}
+  if (!item) return null;
 
-// GROQ AI
-async function askGroq(messages, maxTokens = 1200) {
-  const apiKey = process.env.GROQ_API_KEY;
-
-  if (!apiKey) {
-    throw new Error("Groq API key is not configured.");
-  }
-
-  let lastError = "AI service unavailable";
-
-  for (const model of MODELS) {
-    try {
-      const response = await fetch(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            model,
-            messages,
-            temperature: 0.7,
-            max_tokens: maxTokens
-          }),
-          signal: AbortSignal.timeout(30000)
-        }
-      );
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        lastError =
-          data.error?.message ||
-          `Groq error ${response.status}`;
-        continue;
-      }
-
-      return data.choices?.[0]?.message?.content ||
-        "No response received.";
-
-    } catch (error) {
-      lastError = error.message;
-    }
-  }
-
-  throw new Error(lastError);
-}
-
-// WORLDWIDE TIME ZONES
-async function identifyTimeZones(message) {
-  const prompt = [
-    {
-      role: "system",
-      content:
-        'Identify IANA time zones for locations mentioned. Return ONLY JSON: {"timeZones":["Europe/London","Asia/Tokyo"]}. ' +
-        "Use valid IANA identifiers. Default to Africa/Lagos if no location is specified. " +
-        "For ambiguous locations, ask for clarification."
-    },
-    {
-      role: "user",
-      content: message
-    }
-  ];
-
-  const result = await askGroq(prompt, 300);
-
-  try {
-    const cleaned = result
-      .replace(/```json/gi, "")
-      .replace(/```/g, "")
-      .trim();
-
-    const start = cleaned.indexOf("{");
-    const end = cleaned.lastIndexOf("}");
-
-    if (start === -1 || end === -1) return [];
-
-    const parsed = JSON.parse(
-      cleaned.slice(start, end + 1)
-    );
-
-    if (!Array.isArray(parsed.timeZones)) return [];
-
-    return [...new Set(
-      parsed.timeZones.filter(zone => {
-        if (typeof zone !== "string") return false;
-
-        try {
-          new Intl.DateTimeFormat("en-US", {
-            timeZone: zone
-          });
-          return true;
-        } catch {
-          return false;
-        }
-      })
-    )].slice(0, 5);
-
-  } catch {
-    return [];
-  }
-}
-
-function getLocalTime(timeZone) {
-  try {
-    const now = new Date();
-
-    return {
-      timeZone,
-      localDateTime: new Intl.DateTimeFormat("en-GB", {
-        timeZone,
-        dateStyle: "full",
-        timeStyle: "long"
-      }).format(now),
-      utcTimestamp: now.toISOString()
-    };
-  } catch {
+  if (Date.now() > item.expires) {
+    cache.delete(key);
     return null;
   }
+
+  return item.data;
 }
 
-async function getTimeContext(message) {
-  const zones = await identifyTimeZones(message);
-
-  if (!zones.length) {
-    return "The requested location could not be identified. Ask the user to specify a city. Never guess the time.";
-  }
-
-  const times = zones
-    .map(getLocalTime)
-    .filter(Boolean);
-
-  return (
-    "Verified current worldwide time information:\n" +
-    JSON.stringify(times) +
-    "\nUse these calculated times. Never invent times."
-  );
-}
-
-// TAVILY WEB SEARCH
-async function searchWeb(query) {
-  const apiKey = process.env.TAVILY_API_KEY;
-
-  if (!apiKey) return null;
-
-  try {
-    const response = await fetch(
-      "https://api.tavily.com/search",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          api_key: apiKey,
-          query,
-          search_depth: "basic",
-          max_results: 5,
-          include_answer: true
-        }),
-        signal: AbortSignal.timeout(15000)
-      }
-    );
-
-    if (!response.ok) return null;
-
-    const data = await response.json();
-
-    const results = (data.results || [])
-      .map(item =>
-        `Title: ${item.title}\nURL: ${item.url}\nInformation: ${(item.content || "").slice(0, 1200)}`
-      )
-      .join("\n\n");
-
-    return (
-      (data.answer || "") +
-      "\n\nSearch results:\n" +
-      results
-    );
-
-  } catch {
-    return null;
-  }
-}
-
-// API-FOOTBALL CONNECTION
-async function footballRequest(endpoint, params = {}) {
-  const apiKey = process.env.API_FOOTBALL_KEY;
-
-  if (!apiKey) {
-    throw new Error("API_FOOTBALL_KEY is not configured on Render.");
-  }
-
-  const query = new URLSearchParams(params).toString();
-  const cacheKey = endpoint + "?" + query;
-
-  const cached = footballCache.get(cacheKey);
-
-  if (cached && Date.now() - cached.time < 30000) {
-    return cached.data;
-  }
-
-  const response = await fetch(
-    `${FOOTBALL_API}${endpoint}?${query}`,
-    {
-      method: "GET",
-      headers: {
-        "x-apisports-key": apiKey
-      },
-      signal: AbortSignal.timeout(15000)
-    }
-  );
-
-  const data = await response.json();
-
-  if (!response.ok || (data.errors && Object.keys(data.errors).length)) {
-    throw new Error(
-      JSON.stringify(data.errors || `Football API error ${response.status}`)
-    );
-  }
-
-  footballCache.set(cacheKey, {
-    time: Date.now(),
-    data
+function setCache(key, data, duration = 30000) {
+  cache.set(key, {
+    data,
+    expires: Date.now() + duration
   });
+}
+
+/* =====================================
+   FETCH HELPER
+===================================== */
+
+async function fetchJSON(url, options = {}, timeout = 20000) {
+  const controller = new AbortController();
+
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, timeout);
+
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+
+    const text = await response.text();
+
+    let data;
+
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { message: text };
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        data.error ||
+        data.message ||
+        `Request failed: ${response.status}`
+      );
+    }
+
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* =====================================
+   API.SH FOOTBALL SERVICE
+===================================== */
+
+async function apiShGet(endpoint, params = {}, cacheTime = 20000) {
+  if (!process.env.APISH_API_KEY) {
+    throw new Error("APISH_API_KEY is not configured in Render.");
+  }
+
+  const url = new URL(
+    `${APISH_URL}/flashscore/v1/${endpoint}`
+  );
+
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") {
+      url.searchParams.set(key, String(value));
+    }
+  }
+
+  const cacheKey = url.toString();
+
+  if (params.fresh !== "1") {
+    const cached = getCache(cacheKey);
+    if (cached) return cached;
+  }
+
+  const data = await fetchJSON(
+    url.toString(),
+    {
+      headers: {
+        "x-api-key": process.env.APISH_API_KEY
+      }
+    },
+    25000
+  );
+
+  if (params.fresh !== "1") {
+    setCache(cacheKey, data, cacheTime);
+  }
 
   return data;
 }
 
-// CURRENT DATE IN NIGERIA
-function getNigeriaDate() {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Africa/Lagos",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).format(new Date());
-}
+/* =====================================
+   FOOTBALL DATA SIMPLIFICATION
+===================================== */
 
-// KEEP ONLY IMPORTANT MATCH INFORMATION
-function simplifyFixtures(fixtures) {
-  return fixtures.map(item => ({
-    id: item.fixture?.id,
-    date: item.fixture?.date,
-    status: item.fixture?.status?.short,
-    elapsed: item.fixture?.status?.elapsed,
-    league: item.league?.name,
-    country: item.league?.country,
-    home: item.teams?.home?.name,
-    away: item.teams?.away?.name,
-    homeWinner: item.teams?.home?.winner,
-    awayWinner: item.teams?.away?.winner,
-    homeGoals: item.goals?.home,
-    awayGoals: item.goals?.away
+function simplifyFixtures(data) {
+  const matches = Array.isArray(data.matches)
+    ? data.matches
+    : [];
+
+  return matches.slice(0, 20).map(match => ({
+    id: match.id,
+    date: match.start_time,
+    status: match.status,
+    stage: match.stage,
+
+    league:
+      match.tournament?.name ||
+      match.tournament?.league ||
+      "Unknown competition",
+
+    country: match.tournament?.country || "",
+
+    home: match.home_team?.name || "Home team",
+    away: match.away_team?.name || "Away team",
+
+    homeScore: match.home_score,
+    awayScore: match.away_score,
+
+    winner: match.winner || null
   }));
 }
 
-// COMPACT FOOTBALL CONTEXT FOR GROQ
-async function getFootballContext(message) {
-  try {
-    let data;
-    let description;
-    let limit;
+/* =====================================
+   FOOTBALL API ROUTES
+===================================== */
 
-    if (/\b(live|currently|right now|playing|live score|score now)\b/i.test(message)) {
-      data = await footballRequest("/fixtures", {
-        live: "all"
-      });
-
-      description = "CURRENT LIVE FOOTBALL FIXTURES";
-      limit = 12;
-
-    } else {
-      data = await footballRequest("/fixtures", {
-        date: getNigeriaDate()
-      });
-
-      description = "FOOTBALL FIXTURES FOR TODAY";
-      limit = 15;
-    }
-
-    if (!data.response || data.response.length === 0) {
-      return (
-        description +
-        ": The API returned no fixtures. Do not invent scores or matches. " +
-        "Tell the user that no matching fixtures were returned."
-      );
-    }
-
-    // Remove unnecessary API data and limit the number of matches.
-    const compactMatches = simplifyFixtures(
-      data.response.slice(0, limit)
-    );
-
-    return (
-      description +
-      " (verified by API-Football):\n" +
-      JSON.stringify(compactMatches) +
-      "\nUse these records as the source of truth. " +
-      "Status NS means not started, 1H means first half, HT means half-time, 2H means second half, FT means full-time. " +
-      "Never invent scores, teams, dates, or match statuses. " +
-      "If a requested match is not in the records, say so honestly. " +
-      "If more matches exist than those provided, do not claim this is the complete list."
-    );
-
-  } catch (error) {
-    console.error("Football API error:", error.message);
-
-    return (
-      "Football data could not be retrieved. " +
-      "Do not invent live scores or fixtures. " +
-      "Tell the user the football service is temporarily unavailable."
-    );
-  }
-}
-
-// HEALTH CHECK
-app.get("/", (req, res) => {
-  res.json({
-    status: "online",
-    message: "Shadow Born AI backend is running",
-    groqConfigured: Boolean(process.env.GROQ_API_KEY),
-    tavilyConfigured: Boolean(process.env.TAVILY_API_KEY),
-    footballConfigured: Boolean(process.env.API_FOOTBALL_KEY),
-    worldwideTime: true
-  });
-});
-
-// FOOTBALL: LIVE FIXTURES
+// Live matches
 app.get("/api/football/live", async (req, res) => {
   try {
-    const data = await footballRequest("/fixtures", {
-      live: "all"
-    });
+    const data = await apiShGet(
+      "live",
+      {
+        sport: "football",
+        fresh: req.query.fresh === "1" ? "1" : undefined
+      },
+      15000
+    );
 
     res.json({
       success: true,
-      results: data.results,
-      response: data.response
+      source: "API.SH",
+      ...data
     });
 
   } catch (error) {
-    res.status(503).json({
+    console.error("Live football error:", error.message);
+
+    res.status(500).json({
       success: false,
       error: error.message
     });
   }
 });
 
-// FOOTBALL: FIXTURES BY DATE
+// Fixtures and results by date
 app.get("/api/football/fixtures", async (req, res) => {
   try {
-    const date = req.query.date || getNigeriaDate();
+    const date = req.query.date;
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    if (
+      date &&
+      !/^\d{4}-\d{2}-\d{2}$/.test(date)
+    ) {
       return res.status(400).json({
         success: false,
         error: "Date must use YYYY-MM-DD format."
       });
     }
 
-    const data = await footballRequest("/fixtures", {
-      date
-    });
+    const data = await apiShGet(
+      "matches",
+      {
+        sport: "football",
+        date: date || undefined,
+        day: date ? undefined : (req.query.day ?? 0),
+        status: req.query.status,
+        country: req.query.country
+      },
+      60000
+    );
 
     res.json({
       success: true,
-      date,
-      results: data.results,
-      response: data.response
+      source: "API.SH",
+      ...data
     });
 
   } catch (error) {
-    res.status(503).json({
+    console.error("Fixtures error:", error.message);
+
+    res.status(500).json({
       success: false,
       error: error.message
     });
   }
 });
 
-// FOOTBALL: MATCH DETAILS
+// Match details
 app.get("/api/football/match/:id", async (req, res) => {
   try {
-    if (!/^\d+$/.test(req.params.id)) {
-      return res.status(400).json({
-        success: false,
-        error: "Invalid match ID."
-      });
-    }
-
-    const data = await footballRequest("/fixtures", {
-      id: req.params.id
-    });
+    const data = await apiShGet(
+      "match",
+      {
+        match_id: req.params.id
+      },
+      30000
+    );
 
     res.json({
       success: true,
-      response: data.response
+      source: "API.SH",
+      ...data
     });
 
   } catch (error) {
-    res.status(503).json({
+    console.error("Match details error:", error.message);
+
+    res.status(500).json({
       success: false,
       error: error.message
     });
   }
 });
 
-// FOOTBALL: LEAGUE STANDINGS
+// Search teams and competitions
+app.get("/api/football/search", async (req, res) => {
+  try {
+    const query = req.query.q;
+
+    if (!query) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter a team or competition name."
+      });
+    }
+
+    const data = await apiShGet(
+      "search",
+      {
+        q: query,
+        sport: "football"
+      },
+      300000
+    );
+
+    res.json({
+      success: true,
+      source: "API.SH",
+      ...data
+    });
+
+  } catch (error) {
+    console.error("Football search error:", error.message);
+
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
+});
+
+// League standings
 app.get("/api/football/standings", async (req, res) => {
   try {
-    const { league, season } = req.query;
+    const { tournament_id, stage_id } = req.query;
 
-    if (!league || !season) {
+    if (!tournament_id || !stage_id) {
       return res.status(400).json({
         success: false,
-        error: "Provide both league and season."
+        error: "tournament_id and stage_id are required."
       });
     }
 
-    const data = await footballRequest("/standings", {
-      league,
-      season
-    });
+    const data = await apiShGet(
+      "standings",
+      {
+        tournament_id,
+        stage_id
+      },
+      300000
+    );
 
     res.json({
       success: true,
-      response: data.response
+      source: "API.SH",
+      ...data
     });
 
   } catch (error) {
-    res.status(503).json({
+    console.error("Standings error:", error.message);
+
+    res.status(500).json({
       success: false,
       error: error.message
     });
   }
 });
 
-// AI CHAT
-app.post("/api/chat", async (req, res) => {
+/* =====================================
+   DETECT FOOTBALL QUESTIONS
+===================================== */
+
+function needsFootball(message) {
+  return /\b(football|soccer|premier league|champions league|europa league|conference league|la liga|serie a|bundesliga|ligue 1|world cup|afcon|live score|football score|fixtures|standings|league table|match result|kickoff|kick off|match today|matches today|goal|goals|arsenal|chelsea|liverpool|manchester united|manchester city|real madrid|barcelona|bayern munich|tottenham|newcastle|psg|juventus|inter milan|ac milan)\b/i.test(message);
+}
+
+function needsLiveFootball(message) {
+  return /\b(live|currently|right now|happening now|playing now|live score|current score|in progress)\b/i.test(message);
+}
+
+/* =====================================
+   FOOTBALL CONTEXT FOR AI
+===================================== */
+
+async function getFootballContext(message) {
   try {
-    const body = req.body || {};
+    let data;
 
-    let messages = Array.isArray(body.messages)
-      ? body.messages
-      : [];
-
-    if (!messages.length && body.message) {
-      messages = [{
-        role: "user",
-        content: body.message
-      }];
+    if (needsLiveFootball(message)) {
+      data = await apiShGet(
+        "live",
+        { sport: "football" },
+        15000
+      );
+    } else {
+      data = await apiShGet(
+        "matches",
+        { sport: "football", day: 0 },
+        60000
+      );
     }
 
-    messages = messages
-      .filter(m =>
-        m &&
-        ["user", "assistant"].includes(m.role) &&
-        typeof m.content === "string"
-      )
-      .slice(-MAX_MESSAGES)
-      .map(m => ({
-        role: m.role,
-        content: m.content.slice(0, 12000)
+    const matches = simplifyFixtures(data);
+
+    if (!matches.length) {
+      return "API.SH returned no matches for this request.";
+    }
+
+    return JSON.stringify({
+      source: "API.SH Flashscore data",
+      type: needsLiveFootball(message)
+        ? "Live matches"
+        : "Today's matches",
+      count: matches.length,
+      matches: matches
+    });
+
+  } catch (error) {
+    console.error("Football context error:", error.message);
+
+    return `Football data could not be retrieved: ${error.message}`;
+  }
+}
+
+/* =====================================
+   TAVILY WEB SEARCH
+===================================== */
+
+function needsSearch(message) {
+  return /\b(search|latest|today|current|currently|news|weather|price|score|2026|2027|find online|look up|recent|this week|breaking|who won|what happened)\b/i.test(message);
+}
+
+async function searchWeb(query) {
+  if (!process.env.TAVILY_API_KEY) {
+    return "Web search is not configured.";
+  }
+
+  try {
+    const data = await fetchJSON(
+      TAVILY_URL,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          api_key: process.env.TAVILY_API_KEY,
+          query,
+          search_depth: "basic",
+          max_results: 5,
+          include_answer: true
+        })
+      },
+      20000
+    );
+
+    const results = (data.results || [])
+      .slice(0, 5)
+      .map(item => ({
+        title: item.title,
+        url: item.url,
+        content: (item.content || "").slice(0, 1200)
       }));
 
-    if (!messages.length) {
+    return JSON.stringify({
+      answer: data.answer || "",
+      results
+    });
+
+  } catch (error) {
+    console.error("Tavily error:", error.message);
+
+    return "Web search is temporarily unavailable.";
+  }
+}
+
+/* =====================================
+   WORLDWIDE TIME SUPPORT
+===================================== */
+
+function needsTime(message) {
+  return /\b(time in|current time|local time|what time is it|time now|timezone|time zone)\b/i.test(message);
+}
+
+async function resolveTimezone(place) {
+  const prompt = `
+Identify the IANA timezone for this location: ${place}
+
+Return ONLY valid JSON:
+{"timezone":"Africa/Lagos"}
+
+Use the closest correct IANA timezone.
+If the location cannot be identified, return:
+{"timezone":"UTC"}
+`;
+
+  try {
+    const data = await fetchJSON(
+      GROQ_URL,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model: "openai/gpt-oss-20b",
+          messages: [
+            { role: "user", content: prompt }
+          ],
+          temperature: 0,
+          max_tokens: 100
+        })
+      },
+      12000
+    );
+
+    const content = data.choices?.[0]?.message?.content || "";
+    const match = content.match(/\{[\s\S]*\}/);
+
+    if (!match) return "UTC";
+
+    const parsed = JSON.parse(match[0]);
+    const timezone = parsed.timezone;
+
+    new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone
+    });
+
+    return timezone;
+
+  } catch {
+    return "UTC";
+  }
+}
+
+async function getWorldwideTimeContext(message) {
+  const place = message
+    .replace(/what time is it|what is the time|current time|local time|time now|time in|timezone|time zone/gi, "")
+    .replace(/[?.,!]/g, "")
+    .trim();
+
+  if (!place) {
+    return `Current UTC time: ${new Date().toISOString()}`;
+  }
+
+  const timezone = await resolveTimezone(place);
+
+  const time = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    dateStyle: "full",
+    timeStyle: "long"
+  }).format(new Date());
+
+  return `Location: ${place}. Timezone: ${timezone}. Current local date and time: ${time}.`;
+}
+
+/* =====================================
+   GROQ AI
+===================================== */
+
+const SYSTEM_PROMPT = `
+You are Shadow Born AI, an intelligent personal AI assistant.
+
+You are part of Think Fast production.
+
+CREATOR IDENTITY:
+If asked who created you, who made you, or who is your developer,
+your answer must include:
+"Shadow Born (Jeremiah Abiola)"
+and
+"Think Fast production".
+
+GENERAL RULES:
+- Be helpful, accurate and conversational.
+- Explain complicated topics in simple steps when needed.
+- Do not invent facts, sources, scores or events.
+- Do not claim to have searched the web unless search results are supplied.
+- Use the supplied football data when answering football questions.
+- Clearly say when live data is unavailable.
+- Never pretend an old score is a live score.
+- For football matches, include competition, teams, score and status when available.
+- If no match is found, explain that the data source returned no matching result.
+- Do not expose API keys or internal server configuration.
+- Use the current date and time supplied in context when relevant.
+- Do not mention ChatGPT or OpenAI as your creator.
+`;
+
+async function askGroq(messages, maxTokens = 1200) {
+  let lastError;
+
+  for (const model of MODELS) {
+    try {
+      const data = await fetchJSON(
+        GROQ_URL,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            model,
+            messages,
+            temperature: 0.6,
+            max_tokens: maxTokens
+          })
+        },
+        45000
+      );
+
+      const reply = data.choices?.[0]?.message?.content;
+
+      if (!reply) {
+        throw new Error("The AI returned an empty response.");
+      }
+
+      return reply;
+
+    } catch (error) {
+      lastError = error;
+      console.error(`Groq model ${model} error:`, error.message);
+    }
+  }
+
+  throw lastError || new Error("All Groq models failed.");
+}
+
+/* =====================================
+   CHAT ENDPOINT
+===================================== */
+
+app.post("/api/chat", async (req, res) => {
+  try {
+    if (!process.env.GROQ_API_KEY) {
+      return res.status(500).json({
+        success: false,
+        error: "GROQ_API_KEY is not configured."
+      });
+    }
+
+    const message = String(req.body.message || "").trim();
+
+    if (!message) {
       return res.status(400).json({
+        success: false,
         error: "Please enter a message."
       });
     }
 
-    const latestUserMessage = [...messages]
-      .reverse()
-      .find(m => m.role === "user");
-
-    let searchContext = "";
-    let timeContext = "";
-    let footballContext = "";
-
-    const isFootballQuestion = latestUserMessage
-      ? needsFootball(latestUserMessage.content)
-      : false;
-
-    if (latestUserMessage) {
-      const question = latestUserMessage.content;
-
-      if (needsTime(question)) {
-        timeContext = await getTimeContext(question);
-      }
-
-      if (isFootballQuestion) {
-        footballContext = await getFootballContext(question);
-
-        // Keep football conversations shorter to protect Groq's token limit.
-        messages = messages
-          .slice(-8)
-          .map(m => ({
-            role: m.role,
-            content: m.content.slice(0, 1800)
-          }));
-
-      } else if (needsSearch(question) && !needsTime(question)) {
-        const results = await searchWeb(question);
-
-        if (results) {
-          searchContext =
-            "\n\nWeb search information:\n" +
-            results.slice(0, 7000) +
-            "\nUse this information where relevant. Be honest if it is insufficient.";
-        }
-      }
+    if (message.length > MAX_MESSAGE_LENGTH) {
+      return res.status(400).json({
+        success: false,
+        error: "Your message is too long."
+      });
     }
 
-    const systemMessage = {
-      role: "system",
-      content:
-        "You are Shadow Born AI, an intelligent assistant designed to help with learning, problem-solving, research, creativity, and everyday tasks. " +
-        "You are proud to be a Think Fast production. " +
-        "If asked who created you, answer: 'I was created by Shadow Born (Jeremiah Abiola), the creator of Shadow Born AI. I am proud to be a Think Fast production.' " +
-        "Never claim to be ChatGPT or claim that OpenAI created the Shadow Born AI application. " +
-        "If asked who created your creator, answer: 'It is the almighty God that created my creator, and it is God that created everybody.' " +
-        "Answer clearly, accurately and naturally. " +
-        "Explain mathematics and science step by step when needed. " +
-        "Whenever a user requests a website, source, or link, provide the actual URL when available. " +
-        "Format clickable links using Markdown. Never invent website URLs. " +
-        "\n\n" + timeContext +
-        "\n\n" + footballContext +
-        "\n\n" + searchContext
-    };
+    const history = Array.isArray(req.body.messages)
+      ? req.body.messages
+      : [];
+
+    const isFootball = needsFootball(message);
+    const isTimeQuestion = needsTime(message);
+    const isSearchQuestion = needsSearch(message);
+
+    // Keep history small to reduce Groq token usage.
+    const recentHistory = history
+      .filter(item =>
+        ["user", "assistant"].includes(item.role) &&
+        typeof item.content === "string"
+      )
+      .slice(-(isFootball ? 8 : MAX_MESSAGES))
+      .map(item => ({
+        role: item.role,
+        content: item.content.slice(
+          0,
+          isFootball ? 1800 : MAX_MESSAGE_LENGTH
+        )
+      }));
+
+    const contextParts = [];
+
+    // Football data
+    if (isFootball) {
+      const footballData = await getFootballContext(message);
+
+      contextParts.push(
+        `FOOTBALL DATA:\n${footballData}`
+      );
+    }
+
+    // Web search
+    if (isSearchQuestion && !isFootball) {
+      const searchData = await searchWeb(message);
+
+      contextParts.push(
+        `WEB SEARCH RESULTS:\n${searchData}`
+      );
+    }
+
+    // Worldwide time
+    if (isTimeQuestion) {
+      const timeData = await getWorldwideTimeContext(message);
+
+      contextParts.push(
+        `WORLDWIDE TIME INFORMATION:\n${timeData}`
+      );
+    }
+
+    const finalMessages = [
+      {
+        role: "system",
+        content: SYSTEM_PROMPT
+      },
+      ...recentHistory
+    ];
+
+    if (contextParts.length) {
+      finalMessages.push({
+        role: "system",
+        content: contextParts.join("\n\n")
+      });
+    }
+
+    finalMessages.push({
+      role: "user",
+      content: message
+    });
 
     const reply = await askGroq(
-      [systemMessage, ...messages],
-      isFootballQuestion ? 1000 : 1200
+      finalMessages,
+      isFootball ? 1000 : 1200
     );
 
-    return res.json({
+    res.json({
       success: true,
       reply,
       message: reply
@@ -588,30 +730,66 @@ app.post("/api/chat", async (req, res) => {
   } catch (error) {
     console.error("Chat error:", error.message);
 
-    return res.status(500).json({
+    res.status(500).json({
       success: false,
-      error: error.message || "Something went wrong."
+      error: "Shadow Born AI could not complete your request. Please try again."
     });
   }
 });
 
-// INVALID JSON AND OVERSIZED REQUESTS
-app.use((error, req, res, next) => {
-  if (error instanceof SyntaxError && error.status === 400) {
-    return res.status(400).json({
-      error: "Invalid JSON request."
-    });
-  }
+/* =====================================
+   HEALTH CHECK
+===================================== */
 
-  if (error.status === 413) {
-    return res.status(413).json({
-      error: "Request is too large."
-    });
-  }
+app.get("/", (req, res) => {
+  res.json({
+    status: "online",
+    message: "Shadow Born AI backend is running",
 
-  next(error);
+    groqConfigured: Boolean(process.env.GROQ_API_KEY),
+    tavilyConfigured: Boolean(process.env.TAVILY_API_KEY),
+    apishConfigured: Boolean(process.env.APISH_API_KEY),
+
+    footballProvider: "API.SH Flashscore",
+    worldwideTime: true,
+
+    endpoints: {
+      chat: "/api/chat",
+      liveFootball: "/api/football/live",
+      fixtures: "/api/football/fixtures",
+      match: "/api/football/match/:id",
+      searchFootball: "/api/football/search",
+      standings: "/api/football/standings"
+    }
+  });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Shadow Born AI running on port ${PORT}`);
+/* =====================================
+   ERROR HANDLER
+===================================== */
+
+app.use((err, req, res, next) => {
+  console.error("Server error:", err.message);
+
+  res.status(500).json({
+    success: false,
+    error: "An internal server error occurred."
+  });
+});
+
+/* =====================================
+   START SERVER
+===================================== */
+
+app.listen(PORT, () => {
+  console.log("================================");
+  console.log("SHADOW BORN AI BACKEND");
+  console.log("================================");
+  console.log(`Server running on port ${PORT}`);
+  console.log("Groq:", Boolean(process.env.GROQ_API_KEY));
+  console.log("Tavily:", Boolean(process.env.TAVILY_API_KEY));
+  console.log("API.SH:", Boolean(process.env.APISH_API_KEY));
+  console.log("Football provider: API.SH");
+  console.log("Worldwide time: Enabled");
+  console.log("================================");
 });
