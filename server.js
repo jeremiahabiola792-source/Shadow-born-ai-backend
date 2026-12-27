@@ -27,23 +27,23 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: "100kb" }));
 
-// Detect questions requiring web search
+// DETECT WEB SEARCH QUESTIONS
 function needsSearch(message) {
   return /\b(search|latest|today|current|news|weather|price|score|2026|find online)\b/i.test(message);
 }
 
-// Detect time questions
+// DETECT TIME QUESTIONS
 function needsTime(message) {
   return /\b(time|clock|timezone|time zone|date|today|tomorrow|yesterday|time difference|daylight saving)\b/i.test(message);
 }
 
-// Detect football questions
+// DETECT FOOTBALL QUESTIONS
 function needsFootball(message) {
   return /\b(football|soccer|premier league|champions league|europa league|la liga|serie a|bundesliga|ligue 1|fa cup|fixtures|fixture|standings|league table|live score|football score|match|matches|kickoff|kick-off|goal|goals|liverpool|arsenal|chelsea|manchester|man city|man united|real madrid|barcelona|bayern|psg|juventus|tottenham)\b/i.test(message);
 }
 
-// Groq AI
-async function askGroq(messages) {
+// GROQ AI
+async function askGroq(messages, maxTokens = 1200) {
   const apiKey = process.env.GROQ_API_KEY;
 
   if (!apiKey) {
@@ -66,7 +66,7 @@ async function askGroq(messages) {
             model,
             messages,
             temperature: 0.7,
-            max_tokens: 2048
+            max_tokens: maxTokens
           }),
           signal: AbortSignal.timeout(30000)
         }
@@ -92,7 +92,7 @@ async function askGroq(messages) {
   throw new Error(lastError);
 }
 
-// Worldwide time zones
+// WORLDWIDE TIME ZONES
 async function identifyTimeZones(message) {
   const prompt = [
     {
@@ -108,7 +108,7 @@ async function identifyTimeZones(message) {
     }
   ];
 
-  const result = await askGroq(prompt);
+  const result = await askGroq(prompt, 300);
 
   try {
     const cleaned = result
@@ -178,12 +178,12 @@ async function getTimeContext(message) {
 
   return (
     "Verified current worldwide time information:\n" +
-    JSON.stringify(times, null, 2) +
+    JSON.stringify(times) +
     "\nUse these calculated times. Never invent times."
   );
 }
 
-// Tavily web search
+// TAVILY WEB SEARCH
 async function searchWeb(query) {
   const apiKey = process.env.TAVILY_API_KEY;
 
@@ -214,7 +214,7 @@ async function searchWeb(query) {
 
     const results = (data.results || [])
       .map(item =>
-        `Title: ${item.title}\nURL: ${item.url}\nInformation: ${item.content}`
+        `Title: ${item.title}\nURL: ${item.url}\nInformation: ${(item.content || "").slice(0, 1200)}`
       )
       .join("\n\n");
 
@@ -273,23 +273,40 @@ async function footballRequest(endpoint, params = {}) {
   return data;
 }
 
-// Current date in Nigeria
+// CURRENT DATE IN NIGERIA
 function getNigeriaDate() {
-  const parts = new Intl.DateTimeFormat("en-CA", {
+  return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Africa/Lagos",
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
   }).format(new Date());
-
-  return parts;
 }
 
-// Football context for AI chat
+// KEEP ONLY IMPORTANT MATCH INFORMATION
+function simplifyFixtures(fixtures) {
+  return fixtures.map(item => ({
+    id: item.fixture?.id,
+    date: item.fixture?.date,
+    status: item.fixture?.status?.short,
+    elapsed: item.fixture?.status?.elapsed,
+    league: item.league?.name,
+    country: item.league?.country,
+    home: item.teams?.home?.name,
+    away: item.teams?.away?.name,
+    homeWinner: item.teams?.home?.winner,
+    awayWinner: item.teams?.away?.winner,
+    homeGoals: item.goals?.home,
+    awayGoals: item.goals?.away
+  }));
+}
+
+// COMPACT FOOTBALL CONTEXT FOR GROQ
 async function getFootballContext(message) {
   try {
     let data;
     let description;
+    let limit;
 
     if (/\b(live|currently|right now|playing|live score|score now)\b/i.test(message)) {
       data = await footballRequest("/fixtures", {
@@ -297,12 +314,15 @@ async function getFootballContext(message) {
       });
 
       description = "CURRENT LIVE FOOTBALL FIXTURES";
+      limit = 12;
+
     } else {
       data = await footballRequest("/fixtures", {
         date: getNigeriaDate()
       });
 
       description = "FOOTBALL FIXTURES FOR TODAY";
+      limit = 15;
     }
 
     if (!data.response || data.response.length === 0) {
@@ -313,17 +333,25 @@ async function getFootballContext(message) {
       );
     }
 
+    // Remove unnecessary API data and limit the number of matches.
+    const compactMatches = simplifyFixtures(
+      data.response.slice(0, limit)
+    );
+
     return (
       description +
-      " (API-Football verified data):\n" +
-      JSON.stringify(data.response, null, 2) +
+      " (verified by API-Football):\n" +
+      JSON.stringify(compactMatches) +
       "\nUse these records as the source of truth. " +
-      "Do not invent scores, teams, dates, or match statuses. " +
-      "If a requested match is not in the records, say so honestly."
+      "Status NS means not started, 1H means first half, HT means half-time, 2H means second half, FT means full-time. " +
+      "Never invent scores, teams, dates, or match statuses. " +
+      "If a requested match is not in the records, say so honestly. " +
+      "If more matches exist than those provided, do not claim this is the complete list."
     );
 
   } catch (error) {
     console.error("Football API error:", error.message);
+
     return (
       "Football data could not be retrieved. " +
       "Do not invent live scores or fixtures. " +
@@ -356,6 +384,7 @@ app.get("/api/football/live", async (req, res) => {
       results: data.results,
       response: data.response
     });
+
   } catch (error) {
     res.status(503).json({
       success: false,
@@ -386,6 +415,7 @@ app.get("/api/football/fixtures", async (req, res) => {
       results: data.results,
       response: data.response
     });
+
   } catch (error) {
     res.status(503).json({
       success: false,
@@ -412,6 +442,7 @@ app.get("/api/football/match/:id", async (req, res) => {
       success: true,
       response: data.response
     });
+
   } catch (error) {
     res.status(503).json({
       success: false,
@@ -441,6 +472,7 @@ app.get("/api/football/standings", async (req, res) => {
       success: true,
       response: data.response
     });
+
   } catch (error) {
     res.status(503).json({
       success: false,
@@ -491,6 +523,10 @@ app.post("/api/chat", async (req, res) => {
     let timeContext = "";
     let footballContext = "";
 
+    const isFootballQuestion = latestUserMessage
+      ? needsFootball(latestUserMessage.content)
+      : false;
+
     if (latestUserMessage) {
       const question = latestUserMessage.content;
 
@@ -498,15 +534,24 @@ app.post("/api/chat", async (req, res) => {
         timeContext = await getTimeContext(question);
       }
 
-      if (needsFootball(question)) {
+      if (isFootballQuestion) {
         footballContext = await getFootballContext(question);
+
+        // Keep football conversations shorter to protect Groq's token limit.
+        messages = messages
+          .slice(-8)
+          .map(m => ({
+            role: m.role,
+            content: m.content.slice(0, 1800)
+          }));
+
       } else if (needsSearch(question) && !needsTime(question)) {
         const results = await searchWeb(question);
 
         if (results) {
           searchContext =
             "\n\nWeb search information:\n" +
-            results +
+            results.slice(0, 7000) +
             "\nUse this information where relevant. Be honest if it is insufficient.";
         }
       }
@@ -529,10 +574,10 @@ app.post("/api/chat", async (req, res) => {
         "\n\n" + searchContext
     };
 
-    const reply = await askGroq([
-      systemMessage,
-      ...messages
-    ]);
+    const reply = await askGroq(
+      [systemMessage, ...messages],
+      isFootballQuestion ? 1000 : 1200
+    );
 
     return res.json({
       success: true,
