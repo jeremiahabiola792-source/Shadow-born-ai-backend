@@ -18,7 +18,7 @@ const MODELS = [
 ];
 
 const MAX_MESSAGES = 30;
-const footballCache = new Map();
+const sportsCache = new Map();
 
 app.use(express.json({ limit: "1mb" }));
 
@@ -27,24 +27,87 @@ app.use((req, res, next) => {
   res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
 
-  if (req.method === "OPTIONS") {
-    return res.sendStatus(204);
-  }
-
+  if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
+
+/* =====================================
+   SUPPORTED SPORTS
+===================================== */
+
+const SPORTS = {
+  football: ["football", "soccer"],
+  tennis: ["tennis"],
+  basketball: ["basketball"],
+  hockey: ["hockey", "ice hockey"],
+  "american-football": ["american football", "nfl"],
+  baseball: ["baseball", "mlb"],
+  handball: ["handball"],
+  rugby: ["rugby"],
+  floorball: ["floorball"],
+  bandy: ["bandy"],
+  futsal: ["futsal"],
+  volleyball: ["volleyball"],
+  cricket: ["cricket"],
+  darts: ["darts"],
+  snooker: ["snooker"],
+  boxing: ["boxing"],
+  "beach-volleyball": ["beach volleyball"],
+  "aussie-rules": ["australian rules", "aussie rules"],
+  "rugby-league": ["rugby league"],
+  badminton: ["badminton"],
+  "water-polo": ["water polo"],
+  "field-hockey": ["field hockey"],
+  "table-tennis": ["table tennis", "ping pong"],
+  "beach-soccer": ["beach soccer"],
+  mma: ["mma", "mixed martial arts"],
+  netball: ["netball"],
+  esports: ["esports", "e-sports"]
+};
+
+function normalizeSport(value) {
+  const input = String(value || "").toLowerCase().trim();
+
+  if (!input) return null;
+
+  for (const [sport, aliases] of Object.entries(SPORTS)) {
+    if (sport === input || aliases.includes(input)) {
+      return sport;
+    }
+  }
+
+  return null;
+}
+
+function detectSport(message, explicitSport = "") {
+  const explicit = normalizeSport(explicitSport);
+  if (explicit) return explicit;
+
+  const text = String(message || "").toLowerCase();
+
+  for (const [sport, aliases] of Object.entries(SPORTS)) {
+    if (aliases.some(alias => {
+      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`\\b${escaped}\\b`, "i").test(text);
+    })) {
+      return sport;
+    }
+  }
+
+  return null;
+}
 
 /* =====================================
    CACHE
 ===================================== */
 
 function cacheGet(key) {
-  const item = footballCache.get(key);
+  const item = sportsCache.get(key);
 
   if (!item) return null;
 
   if (Date.now() > item.expires) {
-    footballCache.delete(key);
+    sportsCache.delete(key);
     return null;
   }
 
@@ -52,7 +115,7 @@ function cacheGet(key) {
 }
 
 function cacheSet(key, value, seconds = 60) {
-  footballCache.set(key, {
+  sportsCache.set(key, {
     value,
     expires: Date.now() + seconds * 1000
   });
@@ -89,7 +152,9 @@ async function fetchJSON(url, options = {}, timeout = 25000) {
         data?.message ||
         `Request failed (${response.status})`;
 
-      throw new Error(message);
+      throw new Error(
+        typeof message === "string" ? message : JSON.stringify(message)
+      );
     }
 
     return data;
@@ -102,7 +167,7 @@ async function fetchJSON(url, options = {}, timeout = 25000) {
    API.SH REQUEST
 ===================================== */
 
-async function footballRequest(endpoint, params = {}) {
+async function sportsRequest(endpoint, params = {}) {
   if (!APISH_API_KEY) {
     throw new Error("APISH_API_KEY is missing from Render.");
   }
@@ -123,11 +188,21 @@ async function footballRequest(endpoint, params = {}) {
 }
 
 /* =====================================
-   FOOTBALL QUESTION DETECTION
+   QUESTION DETECTION
 ===================================== */
 
-function needsFootball(message) {
-  return /\b(football|soccer|match|matches|score|scores|scored|result|results|fixture|fixtures|standings|league table|premier league|champions league|europa league|fa cup|world cup|afcon|goal|goals|live game|live match)\b/i.test(message);
+function needsSports(message) {
+  const text = String(message || "").toLowerCase();
+
+  const keywords =
+    /\b(score|scores|scored|result|results|fixture|fixtures|standings|league table|match|matches|game|games|live|tournament|competition|championship|playoff|play-offs|season|won|winner|goals|points|sets|innings|rounds|ranking|rankings)\b/i;
+
+  const sport = detectSport(text);
+
+  const teamTerms =
+    /\b(team|club|fc|united|city|arsenal|chelsea|liverpool|barcelona|madrid|warriors|lakers|celtics|yankees|dodgers|chiefs|patriots|eagles|cricket|tennis|football|soccer|basketball|baseball|rugby|volleyball|hockey|badminton|boxing|mma|netball)\b/i;
+
+  return Boolean(sport || keywords.test(text) && teamTerms.test(text));
 }
 
 function isLiveQuestion(message) {
@@ -143,7 +218,7 @@ function isFixtureQuestion(message) {
 ===================================== */
 
 function getRequestedDateRange(message) {
-  const text = message.toLowerCase();
+  const text = String(message || "").toLowerCase();
   const now = new Date();
 
   const yearMatch = text.match(/\b(20\d{2})\b/);
@@ -205,9 +280,16 @@ function getRequestedDateRange(message) {
 }
 
 function matchIsInRange(match, range) {
-  if (!range || !match?.start_time) return true;
+  if (!range) return true;
 
-  const date = new Date(match.start_time);
+  const value =
+    match?.start_time ||
+    match?.startTime ||
+    match?.date;
+
+  if (!value) return false;
+
+  const date = new Date(value);
 
   if (Number.isNaN(date.getTime())) return false;
 
@@ -220,7 +302,7 @@ function matchIsInRange(match, range) {
 
 function cleanTeamQuery(value) {
   return String(value || "")
-    .replace(/\b(what|was|were|is|are|the|score|scores|result|results|of|for|against|versus|vs|football|soccer|team|club|match|matches|game|played|play|playing|yesterday|today|tomorrow|last|week|year|this|season|in|on|at|show|me|tell|give|find|check|please|who|won|between|latest|recent|finished|final|live|current|currently|right|now|their|its|did|do|has|have|how|many|goals|goal|scored|standings|fixture|fixtures|upcoming|next)\b/gi, " ")
+    .replace(/\b(what|was|were|is|are|the|score|scores|result|results|of|for|against|versus|vs|football|soccer|basketball|tennis|baseball|rugby|volleyball|hockey|cricket|badminton|boxing|mma|team|club|match|matches|game|games|played|play|playing|yesterday|today|tomorrow|last|week|year|this|season|in|on|at|show|me|tell|give|find|check|please|who|won|between|latest|recent|finished|final|live|current|currently|right|now|their|its|did|do|has|have|how|many|goals|goal|scored|points|sets|innings|standings|fixture|fixtures|upcoming|next)\b/gi, " ")
     .replace(/\b20\d{2}\b/g, " ")
     .replace(/[?!,.:;()[\]{}]/g, " ")
     .replace(/\s+/g, " ")
@@ -230,25 +312,21 @@ function cleanTeamQuery(value) {
 function extractTeamQueries(message) {
   let text = String(message || "").trim();
 
-  // Remove common question beginnings.
   text = text.replace(
-    /^(?:please\s+)?(?:can you\s+)?(?:tell me\s+)?(?:what was|what is|what's|show me|check|find|give me)\s+/i,
+    /^(?:please\s+)?(?:can you\s+)?(?:tell me\s+)?(?:what was|what is|what's|show me|check|find|give me|who won|what happened to)\s+/i,
     ""
   );
 
-  // Remove common score/result phrases.
   text = text.replace(
     /^(?:the\s+)?(?:score|result|results|fixtures|matches)\s+(?:of|for)\s+/i,
     ""
   );
 
-  // Remove common question endings.
   text = text.replace(
-    /\s+(?:score|result|results|match|matches|game|goals|today|yesterday|tomorrow|last week|last year|this year|in 20\d{2})\s*[?!.,]*$/i,
+    /\s+(?:score|result|results|match|matches|game|games|goals|points|sets|innings|today|yesterday|tomorrow|last week|last year|this year|in 20\d{2})\s*[?!.,]*$/i,
     ""
   );
 
-  // Separate two teams in a head-to-head question.
   const versus = text.match(
     /(.+?)\s+(?:against|versus|vs\.?|v\.?)\s+(.+)/i
   );
@@ -266,13 +344,14 @@ function extractTeamQueries(message) {
 }
 
 /* =====================================
-   TEAM NAME NORMALIZATION
+   TEAM NAME MATCHING
 ===================================== */
 
 function normalizeName(name) {
   return String(name || "")
     .toLowerCase()
     .replace(/&/g, "and")
+    .replace(/['’]/g, "")
     .replace(/[^a-z0-9 ]/g, " ")
     .replace(/\b(fc|afc|cf|sc|club)\b/g, " ")
     .replace(/\s+/g, " ")
@@ -287,10 +366,6 @@ function teamScore(team, query) {
 
   if (name === wanted) return 100;
 
-  if (name.startsWith(wanted) || wanted.startsWith(name)) {
-    return 85;
-  }
-
   const wantedWords = wanted.split(" ");
   const nameWords = name.split(" ");
 
@@ -298,129 +373,151 @@ function teamScore(team, query) {
     nameWords.includes(word)
   ).length;
 
-  return Math.round(
-    matching / Math.max(wantedWords.length, 1) * 70
-  );
+  const coverage =
+    matching / Math.max(wantedWords.length, 1);
+
+  const exactWordMatch =
+    wantedWords.every(word => nameWords.includes(word));
+
+  if (exactWordMatch) return 95;
+
+  if (name.startsWith(wanted)) return 85;
+
+  if (wanted.startsWith(name)) return 75;
+
+  return Math.round(coverage * 65);
 }
 
 /* =====================================
    DYNAMIC TEAM SEARCH
+   MEN AND WOMEN ARE BOTH INCLUDED
 ===================================== */
 
-function getSearchVariants(query) {
-  const original = String(query || "").trim();
-
-  const variants = [original];
-
-  // Retry if an unwanted leading word was accidentally included.
-  const withoutLeadingWord = original.replace(
-    /^(?:os|of|the|team)\s+/i,
-    ""
-  ).trim();
-
-  if (
-    withoutLeadingWord &&
-    withoutLeadingWord.toLowerCase() !== original.toLowerCase()
-  ) {
-    variants.push(withoutLeadingWord);
-  }
-
-  return [...new Set(variants)];
-}
-
-async function findFootballTeam(query) {
-  const cacheKey = `team:${normalizeName(query)}`;
+async function findSportsTeams(query, sport = null) {
+  const cacheKey =
+    `teams:${normalizeName(query)}:${sport || "all"}`;
 
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
 
-  for (const searchQuery of getSearchVariants(query)) {
-    const data = await footballRequest("search", {
+  const variants = [
+    String(query || "").trim()
+  ];
+
+  const shortened = String(query || "")
+    .replace(/^(?:os|of|the|team)\s+/i, "")
+    .trim();
+
+  if (shortened && shortened !== query) {
+    variants.push(shortened);
+  }
+
+  let allTeams = [];
+
+  for (const searchQuery of [...new Set(variants)]) {
+    const data = await sportsRequest("search", {
       q: searchQuery,
       type: "teams",
-      sport: "football"
+      ...(sport ? { sport } : {})
     });
 
     const results = Array.isArray(data.results)
       ? data.results
       : [];
 
-    const teams = results.filter(item =>
+    allTeams.push(...results.filter(item =>
       String(item.type || "").toLowerCase() === "team" &&
       item.id &&
       item.name
-    );
-
-    if (!teams.length) continue;
-
-    const ranked = teams
-      .map(team => ({
-        ...team,
-        score: teamScore(team, searchQuery)
-      }))
-      .sort((a, b) => b.score - a.score);
-
-    const best = ranked[0];
-
-    if (!best || best.score < 35) continue;
-
-    const second = ranked[1];
-
-    if (
-      second &&
-      best.score < 100 &&
-      second.score >= best.score - 5 &&
-      normalizeName(second.name) !== normalizeName(best.name)
-    ) {
-      return {
-        ambiguous: true,
-        query: searchQuery,
-        candidates: ranked.slice(0, 5).map(team => ({
-          id: team.id,
-          name: team.name,
-          country: team.country || "",
-          gender: team.gender || ""
-        }))
-      };
-    }
-
-    const seniorTeam = ranked.find(team =>
-      team.score >= best.score - 10 &&
-      !/\b(u1[0-9]|u2[0-3]|women|ladies|youth|reserves|ii)\b/i.test(team.name) &&
-      (!team.gender || /men/i.test(team.gender))
-    );
-
-    const selected = seniorTeam || best;
-
-    const result = {
-      id: selected.id,
-      name: selected.name,
-      country: selected.country || "",
-      gender: selected.gender || ""
-    };
-
-    cacheSet(cacheKey, result, 3600);
-
-    return result;
+    ));
   }
 
-  return null;
+  // Remove duplicate team IDs.
+  const unique = [
+    ...new Map(
+      allTeams.map(team => [String(team.id), team])
+    ).values()
+  ];
+
+  const ranked = unique
+    .map(team => ({
+      ...team,
+      score: Math.max(
+        ...variants.map(variant => teamScore(team, variant))
+      )
+    }))
+    .filter(team => team.score >= 35)
+    .sort((a, b) => b.score - a.score);
+
+  if (!ranked.length) return [];
+
+  // Keep close matches so that men and women are not silently excluded.
+  const bestScore = ranked[0].score;
+
+  const candidates = ranked
+    .filter(team => team.score >= Math.max(35, bestScore - 12))
+    .slice(0, 10)
+    .map(team => ({
+      id: team.id,
+      name: team.name,
+      sport: team.sport || "",
+      country: team.country || "",
+      gender: team.gender || "",
+      score: team.score
+    }));
+
+  cacheSet(cacheKey, candidates, 1800);
+
+  return candidates;
+}
+
+function chooseTeam(candidates, query) {
+  if (!candidates.length) return null;
+
+  const exact = candidates.filter(team =>
+    normalizeName(team.name) === normalizeName(query)
+  );
+
+  if (exact.length === 1) return exact[0];
+
+  // If multiple exact results exist, preserve both genders.
+  if (exact.length > 1) {
+    return {
+      ambiguous: true,
+      candidates: exact
+    };
+  }
+
+  const best = candidates[0];
+
+  const close = candidates.filter(team =>
+    team.score >= best.score - 5
+  );
+
+  if (close.length > 1) {
+    return {
+      ambiguous: true,
+      candidates: close
+    };
+  }
+
+  return best;
 }
 
 /* =====================================
    TEAM RESULTS
 ===================================== */
 
-async function getTeamResults(teamId, requestedRange = null) {
+async function getTeamResults(teamId, sport, requestedRange = null) {
   const allMatches = [];
   let page = 0;
 
   const MAX_PAGES = 12;
 
   for (let count = 0; count < MAX_PAGES; count++) {
-    const data = await footballRequest("team/results", {
+    const data = await sportsRequest("team/results", {
       team_id: teamId,
-      sport: "football",
+      sport,
       page
     });
 
@@ -434,7 +531,9 @@ async function getTeamResults(teamId, requestedRange = null) {
 
     if (requestedRange) {
       const dates = matches
-        .map(match => new Date(match.start_time).getTime())
+        .map(match => new Date(
+          match.start_time || match.startTime || match.date
+        ).getTime())
         .filter(Number.isFinite);
 
       if (
@@ -447,15 +546,11 @@ async function getTeamResults(teamId, requestedRange = null) {
 
     const nextPage = data.next_page;
 
-    if (nextPage === null || nextPage === undefined) {
-      break;
-    }
+    if (nextPage === null || nextPage === undefined) break;
 
     page = Number(nextPage);
 
-    if (!Number.isInteger(page) || page <= 0) {
-      break;
-    }
+    if (!Number.isInteger(page) || page <= 0) break;
   }
 
   return allMatches;
@@ -465,10 +560,10 @@ async function getTeamResults(teamId, requestedRange = null) {
    TEAM FIXTURES
 ===================================== */
 
-async function getTeamFixtures(teamId) {
-  const data = await footballRequest("team/fixtures", {
+async function getTeamFixtures(teamId, sport) {
+  const data = await sportsRequest("team/fixtures", {
     team_id: teamId,
-    sport: "football"
+    sport
   });
 
   return Array.isArray(data.matches)
@@ -480,10 +575,8 @@ async function getTeamFixtures(teamId) {
    LIVE MATCHES
 ===================================== */
 
-async function getLiveMatches() {
-  const data = await footballRequest("live", {
-    sport: "football"
-  });
+async function getLiveMatches(sport) {
+  const data = await sportsRequest("live", { sport });
 
   return Array.isArray(data.matches)
     ? data.matches
@@ -491,12 +584,10 @@ async function getLiveMatches() {
 }
 
 /* =====================================
-   MATCH FILTERING
+   OPPONENT FILTER
 ===================================== */
 
 function filterOpponent(matches, opponentQuery) {
-  if (!opponentQuery) return matches;
-
   const wanted = normalizeName(opponentQuery);
 
   return matches.filter(match => {
@@ -504,19 +595,28 @@ function filterOpponent(matches, opponentQuery) {
     const away = normalizeName(match.away_team?.name);
 
     return (
+      home === wanted ||
+      away === wanted ||
       home.includes(wanted) ||
-      away.includes(wanted) ||
-      wanted.includes(home) ||
-      wanted.includes(away)
+      away.includes(wanted)
     );
   });
 }
 
 /* =====================================
-   FOOTBALL CONTEXT
+   SPORTS CONTEXT
 ===================================== */
 
-async function getFootballContext(message) {
+async function getSportsContext(message, requestedSport = "") {
+  const sport = detectSport(message, requestedSport);
+
+  if (!sport) {
+    return {
+      type: "sport_not_identified",
+      message: "Please specify the sport, such as football, basketball, tennis or cricket."
+    };
+  }
+
   const range = getRequestedDateRange(message);
   const teamQueries = extractTeamQueries(message);
 
@@ -524,62 +624,71 @@ async function getFootballContext(message) {
     if (isLiveQuestion(message)) {
       return {
         type: "live_matches",
-        matches: await getLiveMatches()
+        sport,
+        matches: await getLiveMatches(sport)
       };
     }
 
     return {
       type: "no_team_found",
-      message: "No team name could be extracted from the question."
+      sport,
+      message: "No team name could be extracted."
     };
   }
 
-  const teams = [];
+  const selectedTeams = [];
 
   for (const query of teamQueries.slice(0, 2)) {
-    const team = await findFootballTeam(query);
+    const candidates = await findSportsTeams(query, sport);
+
+    const team = chooseTeam(candidates, query);
 
     if (!team) {
       return {
         type: "team_not_found",
+        sport,
         searched: query,
-        message: `No matching team was returned for "${query}".`
+        message: `No matching team was found for "${query}".`
       };
     }
 
     if (team.ambiguous) {
       return {
         type: "ambiguous_team",
+        sport,
         searched: query,
         candidates: team.candidates
       };
     }
 
-    teams.push(team);
+    selectedTeams.push(team);
   }
 
-  // Two teams: find their matches against each other.
-  if (teams.length === 2) {
-    const [first, second] = teams;
+  if (selectedTeams.length === 2) {
+    const [first, second] = selectedTeams;
 
-    const results = await getTeamResults(first.id, range);
+    const results = await getTeamResults(
+      first.id,
+      sport,
+      range
+    );
 
     const matches = filterOpponent(results, second.name)
       .filter(match => matchIsInRange(match, range));
 
     return {
       type: "head_to_head_results",
-      teams,
-      matches: matches.slice(0, 30),
-      requestedRange: range
+      sport,
+      teams: selectedTeams,
+      requestedRange: range,
+      matches: matches.slice(0, 30)
     };
   }
 
-  const team = teams[0];
+  const team = selectedTeams[0];
 
-  // Team live scores.
   if (isLiveQuestion(message)) {
-    const live = await getLiveMatches();
+    const live = await getLiveMatches(sport);
 
     const matches = live.filter(match => {
       const homeId = String(match.home_team?.id || "");
@@ -593,24 +702,28 @@ async function getFootballContext(message) {
 
     return {
       type: "team_live_matches",
+      sport,
       team,
       matches
     };
   }
 
-  // Upcoming matches.
   if (isFixtureQuestion(message)) {
-    const matches = await getTeamFixtures(team.id);
+    const matches = await getTeamFixtures(team.id, sport);
 
     return {
       type: "team_fixtures",
+      sport,
       team,
       matches: matches.slice(0, 30)
     };
   }
 
-  // Historical and recent results.
-  const results = await getTeamResults(team.id, range);
+  const results = await getTeamResults(
+    team.id,
+    sport,
+    range
+  );
 
   const filtered = results.filter(match =>
     matchIsInRange(match, range)
@@ -618,6 +731,7 @@ async function getFootballContext(message) {
 
   return {
     type: "team_results",
+    sport,
     team,
     requestedRange: range,
     matches: filtered.slice(0, 50)
@@ -684,23 +798,30 @@ GENERAL RULES:
 - Never invent facts, scores, dates or statistics.
 - If information is missing, say so honestly.
 
-FOOTBALL RULES:
-- Use supplied API.SH data for football scores and results.
-- Never invent football scores.
+SPORTS RULES:
+- Use supplied API.SH data for sports scores and results.
+- Supported sports include football, tennis, basketball, hockey, American football, baseball, handball, rugby, floorball, bandy, futsal, volleyball, cricket, darts, snooker, boxing, beach volleyball, Australian rules, rugby league, badminton, water polo, field hockey, table tennis, beach soccer, MMA, netball and esports.
+- Support both men's and women's teams whenever the data source provides them.
+- Never automatically exclude a team because of its gender.
+- Distinguish teams with similar names using their country, sport and gender.
+- Never confuse senior, youth, reserve, men's or women's teams.
+- If several teams match, show the candidates and ask the user to choose.
+- Use the requested sport and date range.
 - Distinguish live matches, finished matches and upcoming fixtures.
-- If no matching result is supplied, say that no matching result was returned.
-- If a team search is ambiguous, ask for its country or team category.
-- Do not pretend a team was found if the API did not return it.
-- Use the requested date or year when filtering results.
+- Never invent scores or results.
+- If no matching result is supplied, say that the data source returned no matching result. Do not claim that no match was played.
 - Do not claim historical results are complete if only some pages were retrieved.
 - Include match dates and competitions when available.
-- Do not confuse senior, youth and women's teams.
-- If the football service fails, explain that the data service could not be reached.
+- If the sports service fails, explain that the data service could not be reached.
+- Present sports results in clear Markdown tables whenever appropriate.
 
 IDENTITY:
-If asked who created you, answer:
+-If asked who created you, answer:
 "Shadow Born AI was created by Shadow Born (Jeremiah Abiola), part of Think Fast production."
-
+-If askes who created your creator, answer:
+"My creator was created by Almighty God and it is God that created all human being and other creatures."
+-If asked who is the mother of your creator or shadow born, answer:
+"Mother of my creator is Abiola kehinde oluwabukola."
 Do not claim to be ChatGPT or mention OpenAI as your creator.
 `;
 
@@ -708,14 +829,14 @@ Do not claim to be ChatGPT or mention OpenAI as your creator.
    GROQ AI REQUEST
 ===================================== */
 
-async function askGroq(messages, footballContext = "", webContext = "") {
+async function askGroq(messages, sportsContext = "", webContext = "") {
   if (!GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY is missing from Render.");
   }
 
   const contextMessage = [
-    footballContext
-      ? `FOOTBALL DATA:\n${JSON.stringify(footballContext)}`
+    sportsContext
+      ? `SPORTS DATA:\n${JSON.stringify(sportsContext)}`
       : "",
     webContext
       ? `WEB SEARCH RESULTS:\n${webContext}`
@@ -781,19 +902,19 @@ app.get("/", (req, res) => {
     message: "Shadow Born AI backend is running",
     groqConfigured: Boolean(GROQ_API_KEY),
     tavilyConfigured: Boolean(TAVILY_API_KEY),
-    footballConfigured: Boolean(APISH_API_KEY)
+    sportsConfigured: Boolean(APISH_API_KEY),
+    supportedSports: Object.keys(SPORTS)
   });
 });
 
 /* =====================================
-   FOOTBALL SEARCH API
+   SPORTS SEARCH API
 ===================================== */
 
-app.get("/api/football/search", async (req, res) => {
+app.get("/api/sports/search", async (req, res) => {
   try {
-    const query = String(
-      req.query.q || req.query.team || ""
-    ).trim();
+    const query = String(req.query.q || req.query.team || "").trim();
+    const sport = detectSport("", req.query.sport);
 
     if (!query) {
       return res.status(400).json({
@@ -802,18 +923,20 @@ app.get("/api/football/search", async (req, res) => {
       });
     }
 
-    const team = await findFootballTeam(query);
+    const teams = await findSportsTeams(query, sport);
 
-    if (!team) {
+    if (!teams.length) {
       return res.status(404).json({
         success: false,
-        message: "No matching team was found."
+        message: "No matching teams were found."
       });
     }
 
     res.json({
       success: true,
-      team
+      query,
+      sport: sport || "all",
+      teams
     });
 
   } catch (error) {
@@ -825,13 +948,162 @@ app.get("/api/football/search", async (req, res) => {
 });
 
 /* =====================================
-   FOOTBALL HISTORY API
+   SPORTS HISTORY API
 ===================================== */
 
-app.get("/api/football/history", async (req, res) => {
+app.get("/api/sports/history", async (req, res) => {
   try {
     const query = String(req.query.team || "").trim();
+    const sport = detectSport("", req.query.sport);
+
     const year = Number(req.query.year);
+
+    if (!query || !sport) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a team name and sport."
+      });
+    }
+
+    const candidates = await findSportsTeams(query, sport);
+    const team = chooseTeam(candidates, query);
+
+    if (!team) {
+      return res.status(404).json({
+        success: false,
+        message: "Team not found."
+      });
+    }
+
+    if (team.ambiguous) {
+      return res.status(409).json({
+        success: false,
+        message: "More than one team matched. Select the correct team.",
+        candidates: team.candidates
+      });
+    }
+
+    const range =
+      Number.isInteger(year) && year >= 1900 && year <= 2100
+        ? {
+            start: new Date(Date.UTC(year, 0, 1)),
+            end: new Date(Date.UTC(year + 1, 0, 1))
+          }
+        : null;
+
+    const matches = await getTeamResults(
+      team.id,
+      sport,
+      range
+    );
+
+    res.json({
+      success: true,
+      team,
+      sport,
+      year: range ? year : null,
+      matches: matches.filter(match =>
+        matchIsInRange(match, range)
+      )
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+/* =====================================
+   SPORTS LIVE API
+===================================== */
+
+app.get("/api/sports/live", async (req, res) => {
+  try {
+    const sport = detectSport("", req.query.sport);
+
+    if (!sport) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a supported sport."
+      });
+    }
+
+    const matches = await getLiveMatches(sport);
+
+    res.json({
+      success: true,
+      sport,
+      matches
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+/* =====================================
+   SPORTS FIXTURES API
+===================================== */
+
+app.get("/api/sports/fixtures", async (req, res) => {
+  try {
+    const query = String(req.query.team || "").trim();
+    const sport = detectSport("", req.query.sport);
+
+    if (!query || !sport) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a team name and sport."
+      });
+    }
+
+    const candidates = await findSportsTeams(query, sport);
+    const team = chooseTeam(candidates, query);
+
+    if (!team) {
+      return res.status(404).json({
+        success: false,
+        message: "Team not found."
+      });
+    }
+
+    if (team.ambiguous) {
+      return res.status(409).json({
+        success: false,
+        message: "More than one team matched.",
+        candidates: team.candidates
+      });
+    }
+
+    const matches = await getTeamFixtures(team.id, sport);
+
+    res.json({
+      success: true,
+      sport,
+      team,
+      matches
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+/* =====================================
+   BACKWARD-COMPATIBLE FOOTBALL ROUTES
+===================================== */
+
+app.get("/api/football/search", async (req, res) => {
+  try {
+    const query = String(req.query.q || req.query.team || "").trim();
 
     if (!query) {
       return res.status(400).json({
@@ -840,7 +1112,37 @@ app.get("/api/football/history", async (req, res) => {
       });
     }
 
-    const team = await findFootballTeam(query);
+    const teams = await findSportsTeams(query, "football");
+
+    if (!teams.length) {
+      return res.status(404).json({
+        success: false,
+        message: "No matching team was found."
+      });
+    }
+
+    res.json({
+      success: true,
+      teams
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+app.get("/api/football/history", async (req, res) => {
+  req.query.sport = "football";
+
+  try {
+    const query = String(req.query.team || "").trim();
+    const year = Number(req.query.year);
+
+    const candidates = await findSportsTeams(query, "football");
+    const team = chooseTeam(candidates, query);
 
     if (!team) {
       return res.status(404).json({
@@ -865,7 +1167,11 @@ app.get("/api/football/history", async (req, res) => {
           }
         : null;
 
-    const matches = await getTeamResults(team.id, range);
+    const matches = await getTeamResults(
+      team.id,
+      "football",
+      range
+    );
 
     res.json({
       success: true,
@@ -884,13 +1190,9 @@ app.get("/api/football/history", async (req, res) => {
   }
 });
 
-/* =====================================
-   LIVE FOOTBALL API
-===================================== */
-
 app.get("/api/football/live", async (req, res) => {
   try {
-    const matches = await getLiveMatches();
+    const matches = await getLiveMatches("football");
 
     res.json({
       success: true,
@@ -905,22 +1207,12 @@ app.get("/api/football/live", async (req, res) => {
   }
 });
 
-/* =====================================
-   FOOTBALL FIXTURES API
-===================================== */
-
 app.get("/api/football/fixtures", async (req, res) => {
   try {
     const query = String(req.query.team || "").trim();
 
-    if (!query) {
-      return res.status(400).json({
-        success: false,
-        message: "Enter a team name."
-      });
-    }
-
-    const team = await findFootballTeam(query);
+    const candidates = await findSportsTeams(query, "football");
+    const team = chooseTeam(candidates, query);
 
     if (!team) {
       return res.status(404).json({
@@ -936,7 +1228,7 @@ app.get("/api/football/fixtures", async (req, res) => {
       });
     }
 
-    const matches = await getTeamFixtures(team.id);
+    const matches = await getTeamFixtures(team.id, "football");
 
     res.json({
       success: true,
@@ -975,7 +1267,7 @@ app.post("/api/chat", async (req, res) => {
       });
     }
 
-    let messages = incomingMessages
+    const messages = incomingMessages
       .filter(item =>
         item &&
         ["user", "assistant"].includes(item.role) &&
@@ -1000,25 +1292,25 @@ app.post("/api/chat", async (req, res) => {
       });
     }
 
-    let footballContext = "";
+    let sportsContext = "";
     let webContext = "";
 
-    if (needsFootball(message)) {
+    if (needsSports(message)) {
       try {
-        footballContext = await getFootballContext(message);
+        sportsContext = await getSportsContext(message);
       } catch (error) {
-        console.error("Football error:", error.message);
+        console.error("Sports error:", error.message);
 
-        footballContext = {
-          type: "football_api_error",
+        sportsContext = {
+          type: "sports_api_error",
           message: error.message,
-          instruction: "Do not invent scores. Explain that the football data service could not be reached."
+          instruction: "Do not invent scores. Explain that the sports data service could not be reached."
         };
       }
     }
 
     if (
-      !needsFootball(message) &&
+      !needsSports(message) &&
       needsWebSearch(message)
     ) {
       webContext = await searchWeb(message);
@@ -1026,7 +1318,7 @@ app.post("/api/chat", async (req, res) => {
 
     const reply = await askGroq(
       messages,
-      footballContext,
+      sportsContext,
       webContext
     );
 
@@ -1053,6 +1345,6 @@ app.post("/api/chat", async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(
-    `Shadow Born AI backend running on port ${PORT}`
+    `Shadow Born AI multi-sports backend running on port ${PORT}`
   );
 });
